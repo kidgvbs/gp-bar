@@ -75,7 +75,7 @@ done
 REAL_GPCLIENT=$(realpath "$SRC_GPCLIENT")
 REAL_DIR=$(dirname "$REAL_GPCLIENT")
 
-LOGIN_APP_DST="$DEST_DIR/GP Connect Login.app"
+LOGIN_APP_DST="$DEST_DIR/bin/GP Connect Login.app"
 LOGIN_APP_SRC="$REAL_DIR/GP Connect Login.app"
 if [ ! -d "$LOGIN_APP_SRC" ]; then
   echo "setup-admin: $LOGIN_APP_SRC not found (SAML browser auth needs the GP Connect Login bundle)" >&2
@@ -119,7 +119,12 @@ install -m 0755 -o root -g wheel "$REAL_GPCLIENT" "$DEST_DIR/bin/gpclient"
 # RELATIVE symlink into it: gpclient resolves gpauth as a sibling of its
 # own realpath'd executable, and the symlink keeps that discovery working
 # while the kernel execs the binary in its bundle context.
-rm -rf "$LOGIN_APP_DST"
+# The bundle lives in bin/, NOT the prefix root: gpauth (gpclient >= 3.7)
+# links @rpath dylibs (libgnutls, ...) through an rpath four levels above
+# its executable, which is <prefix>/Frameworks only when the bundle sits
+# in <prefix>/bin — the Homebrew layout. The previous install location
+# (prefix root) is removed too.
+rm -rf "$LOGIN_APP_DST" "$DEST_DIR/GP Connect Login.app"
 ditto "$LOGIN_APP_SRC" "$LOGIN_APP_DST"
 chown -R root:wheel "$LOGIN_APP_DST"
 # Root-owned, non-writable by anyone else: dirs 0755, files keep their
@@ -129,7 +134,7 @@ chown -R root:wheel "$LOGIN_APP_DST"
 find "$LOGIN_APP_DST" -type d -exec chmod 0755 {} +
 find "$LOGIN_APP_DST" -type f -exec chmod go-w {} +
 # ln -sf also replaces a stale bare gpauth file from an earlier install.
-ln -sfn '../GP Connect Login.app/Contents/MacOS/gpauth' "$DEST_DIR/bin/gpauth"
+ln -sfn 'GP Connect Login.app/Contents/MacOS/gpauth' "$DEST_DIR/bin/gpauth"
 # gpclient links @executable_path/../Frameworks/*.dylib (libopenconnect,
 # libgnutls and their transitive closure): a layout-preserving copy keeps
 # those relative load commands valid, so no install_name_tool rewriting is

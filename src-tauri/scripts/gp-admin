@@ -64,7 +64,7 @@ WORKER_TARGET='system/dev.gpbar.worker'
 # the bundle layout, never as a bare Mach-O.
 GPCLIENT="$PREFIX/bin/gpclient"
 GPAUTH="$PREFIX/bin/gpauth"
-GPLOGIN_APP="$PREFIX/GP Connect Login.app"
+GPLOGIN_APP="$PREFIX/bin/GP Connect Login.app"
 
 die() { echo "gp-admin: $*" >&2; exit 1; }
 

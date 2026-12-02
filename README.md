@@ -59,12 +59,14 @@ Creating the tunnel requires root. GP Bar never handles a password itself:
     `/opt/homebrew`, `/usr/local` or an app bundle, and refuses to run
     unless the file, its realpath and every parent directory are
     root-owned,
-  * `GP Connect Login.app` and `bin/gpauth` — gpauth (the SAML drop-in,
+  * `bin/GP Connect Login.app` and `bin/gpauth` — gpauth (the SAML drop-in,
     resolved by gpclient as a sibling of its own executable) is
     **Hardened Runtime**: its code signature validates against its bundle
     context, and the kernel kills a bare Mach-O copy at exec. So the whole
     bundle is copied root-owned and `bin/gpauth` is a relative symlink into
-    it — the exec happens in bundle context, exactly like upstream.
+    it — the exec happens in bundle context, exactly like upstream. The
+    bundle sits in `bin/` (the Homebrew layout) because gpauth finds its
+    `Frameworks` dylibs through an rpath relative to that position.
   * the sudoers grant, written atomically: a dotted, inert temp file in
     `/etc/sudoers.d`, validated on its own with `visudo -cf`, then renamed
     into place. A malformed file can never be live.
