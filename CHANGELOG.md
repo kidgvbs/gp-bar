@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Network-change detection: while Connected, GP Bar watches the physical
+  IPv4 interfaces under the tunnel (`scutil --nwi`). If they change
+  (cable plugged/unplugged, service order change) the panel shows
+  "network changed" and the amber Reconnect is armed (panel and tray),
+  because gpclient's vpnc-script pins the gateway route on the interface
+  that was primary at connect time.
+
+### Docs
+
+- DNS behaviour per gpclient version: ≤ 3.2.x writes manual DNS with
+  `networksetup -setdnsservers` (snapshot/repair/stale-DNS banner apply);
+  ≥ 3.3.0 uses volatile `scutil` `State:` keys, so they are inert there.
+- README: Wi-Fi + Ethernet known limitation.
+
 ## 1.2.0 — 28 October 2026
 
 Hardening round 2: a second full code review (16 findings) implemented

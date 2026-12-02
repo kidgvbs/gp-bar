@@ -11,10 +11,16 @@ interface VpnState {
   gateway: string | null;
   connected_since_epoch_secs: number | null;
   pid: number | null;
-  // While Connected: a fresh connect would go through a named gateway other
-  // than the live one. Backend-owned (see apply_reconnect_armed in
-  // src-tauri/src/vpn.rs) — this side only renders it.
+  // While Connected: a Reconnect is recommended — a fresh connect would go
+  // through a named gateway other than the live one, or the network under
+  // the tunnel changed (network_changed). Backend-owned (see
+  // apply_reconnect_armed in src-tauri/src/vpn.rs) — this side only renders it.
   reconnect_armed: boolean;
+  // While Connected: the physical IPv4 interfaces under the tunnel (ordered,
+  // from `scutil --nwi`) differ from when the tunnel came up. The
+  // vpnc-script pinned the gateway host route on the then-primary
+  // interface, so a reconnect is recommended.
+  network_changed: boolean;
   last_error: string | null;
 }
 
@@ -38,8 +44,10 @@ interface PortalsConfig {
 }
 
 // get_network_health(): stale=true when the VPN is DOWN but the active
-// network service still has manual DNS servers — a crashed gpclient skipped
-// the vpnc-script teardown.
+// network service still has manual DNS servers — a crashed gpclient
+// (<= 3.2.x, whose vpnc-script uses `networksetup -setdnsservers`) skipped
+// the teardown. gpclient >= 3.3.0 uses volatile scutil State: keys instead,
+// so this never fires there.
 interface NetworkHealth {
   stale: boolean;
   service: string | null;
@@ -275,10 +283,17 @@ function render(state: VpnState) {
   statusDot.className = "status-dot " + state.phase.toLowerCase();
   stateBlock.dataset.phase = state.phase;
 
+  actionBtn.title = "";
   switch (state.phase) {
     case "Connected":
       stateLabel.textContent = "Connected";
-      stateDetail.textContent = state.portal + (state.gateway ? ` · ${state.gateway}` : "");
+      stateDetail.textContent =
+        state.portal +
+        (state.gateway ? ` · ${state.gateway}` : "") +
+        (state.network_changed ? " · network changed" : "");
+      actionBtn.title = state.network_changed
+        ? "The network under the VPN changed (Wi-Fi/Ethernet): reconnect to re-route the tunnel"
+        : "";
       // The backend owns the armed flag (reconnect_armed): it survives
       // state refreshes (timer tick, log events) until the switch fires
       // or the pick matches the tunnel again.

@@ -88,8 +88,13 @@ Creating the tunnel requires root. GP Bar never handles a password itself:
   manual DNS of network services — but only from the pre-VPN snapshot the
   wrapper records at connect time (same service only; no snapshot or a
   service mismatch = loud refusal, never a guess). IPv6 manual DNS is
-  snapshotted and restored too. The root exec chain: wrapper, binaries
-  and their `@executable_path` dylibs are root-owned copies outside
+  snapshotted and restored too. This applies to gpclient ≤ 3.2.x, whose
+  embedded script writes manual DNS with `networksetup -setdnsservers`;
+  from 3.3.0 it publishes volatile `scutil` `State:` keys instead and never
+  touches per-service DNS, so snapshot, repair and the stale-DNS banner do
+  nothing there (a crashed worker's `State:` keys last until reboot or a
+  configd restart, which `repair` does not handle). The root exec chain:
+  wrapper, binaries and their `@executable_path` dylibs are root-owned copies outside
   Homebrew, and the vpnc-script that rewrites DNS and routes as root is
   the one EMBEDDED in the gpclient binary — run in-process, no external
   script file searched or enabled. If a future gpclient build were to
@@ -97,6 +102,19 @@ Creating the tunnel requires root. GP Bar never handles a password itself:
   re-open — re-running the setup script after every `brew upgrade`
   refreshes the copies, and the wrapper's ownership checks fail loudly if
   anything drifts.
+
+### Known limitation: Wi-Fi + Ethernet at the same time
+
+With two physical interfaces active, a change under the tunnel (cable
+plugged/unplugged, service order change) can break the VPN. Root cause is
+upstream, in the vpnc-script embedded in gpclient: it pins the route to the
+VPN gateway through the first `default` line of `netstat -rn` (no interface
+scope) and does not refresh it when the network changes. GP Bar cannot fix
+that, but it watches the physical IPv4 interfaces (`scutil --nwi`) while
+connected: when they change, the panel shows "network changed" and arms the
+amber **Reconnect** (panel and tray). Recommended: keep one interface active
+while connected, or fix the network service order. After `brew upgrade
+gpclient`, re-run `setup-admin.sh` (see above).
 
 An alternative elevation design (SMAppService LaunchDaemon + XPC, the
 macOS-blessed road) exists on the `solution-1-smappservice` branch. That

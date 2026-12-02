@@ -56,11 +56,18 @@ pub struct VpnState {
     pub gateway: Option<String>,
     pub connected_since_epoch_secs: Option<i64>,
     pub pid: Option<u32>,
-    /// While Connected: a fresh connect would go through a named gateway
-    /// other than the live one (a gateway switch waiting to happen). The
-    /// panel renders the amber Reconnect off it, the tray menu arms its
-    /// Reconnect item off it — backend-owned, so the two can never drift.
+    /// While Connected, a Reconnect is recommended: either a fresh connect
+    /// would go through a named gateway other than the live one (a gateway
+    /// switch waiting to happen), or the network under the tunnel changed
+    /// (`network_changed`). The panel renders the amber Reconnect off it,
+    /// the tray menu arms its Reconnect item off it — backend-owned, so
+    /// the two can never drift.
     pub reconnect_armed: bool,
+    /// While Connected: the physical IPv4 interfaces under the tunnel
+    /// (ordered, from `scutil --nwi`) differ from when the tunnel came up.
+    /// The vpnc-script pinned the gateway host route on the then-primary
+    /// interface, so a reconnect is recommended.
+    pub network_changed: bool,
     pub last_error: Option<String>,
 }
 
@@ -73,6 +80,7 @@ impl Default for VpnState {
             connected_since_epoch_secs: None,
             pid: None,
             reconnect_armed: false,
+            network_changed: false,
             last_error: None,
         }
     }
@@ -125,6 +133,10 @@ struct Inner {
     /// update (`apply_reconnect_armed`); the controller never reads the
     /// config itself.
     reconnect_target: Option<String>,
+    /// Ordered physical IPv4 interfaces observed under the tunnel when it
+    /// came up (first Connected observation); `None` until then. Compared
+    /// by `apply_underlay`.
+    underlay_baseline: Option<Vec<String>>,
 }
 
 /// The VPN state machine, with its publishing decoupled: `inner` is the
@@ -318,6 +330,21 @@ impl VpnController {
         self.update(|inner| apply_lock(inner, lock));
     }
 
+    /// The physical IPv4 interfaces under the tunnel (`None` = unknown).
+    /// Arms Reconnect when they differ from the baseline taken after the
+    /// tunnel came up (see `apply_underlay`).
+    pub fn observe_underlay(&self, observed: Option<Vec<String>>) {
+        let (change, _) = self.update(|inner| {
+            let before = inner.underlay_baseline.clone();
+            apply_underlay(inner, observed.clone()).then_some((before, observed))
+        });
+        if let Some((before, after)) = change {
+            log::info!(
+                "network under the tunnel changed: {before:?} -> {after:?}; reconnect armed"
+            );
+        }
+    }
+
     /// The in-flight connect attempt's id, iff the phase is Connecting.
     /// The id-only half of the poller gate (no `worker_started`
     /// requirement): `cancel` uses it as the completion's id — the fence
@@ -391,17 +418,57 @@ impl VpnController {
 }
 
 /// Pure half of the armed flag: `reconnect_armed` is true exactly while
-/// Connected AND the fresh-connect target names a gateway other than the
-/// live one. `None` target = gpclient auto-gateway: nothing to switch to.
+/// Connected AND either (a) the fresh-connect target names a gateway other
+/// than the live one, or (b) the physical network under the tunnel changed
+/// (`network_changed`). `None` target = gpclient auto-gateway: nothing to
+/// switch to, which only disables cause (a).
 /// A `None` live gateway (the tunnel came up before the log tailer parsed
 /// its name, or an outside-started worker never wrote our log) counts as a
 /// switch for any explicit target — same semantics the frontend condition
 /// this replaces had. Recomputed by `update` after every mutation.
 fn apply_reconnect_armed(inner: &mut Inner) {
     let armed = inner.state.phase == Phase::Connected
-        && inner.reconnect_target.is_some()
-        && inner.reconnect_target != inner.state.gateway;
+        && ((inner.reconnect_target.is_some() && inner.reconnect_target != inner.state.gateway)
+            || inner.state.network_changed);
     inner.state.reconnect_armed = armed;
+}
+
+/// Forget the underlay baseline and the change flag: called on every
+/// transition that leaves Connected, starts a fresh attempt, or enters
+/// Connected (the next observation takes a fresh baseline).
+fn reset_underlay(inner: &mut Inner) {
+    inner.underlay_baseline = None;
+    inner.state.network_changed = false;
+}
+
+/// Pure half of `VpnController::observe_underlay`. `observed` is the
+/// ordered list of physical IPv4 interfaces (`None` = probe failed). The
+/// first Connected observation is the baseline; a later different list
+/// (a changed set or a reorder — the default route follows service order)
+/// sets `network_changed`, sticky until the tunnel is re-established.
+/// An EMPTY list counts as unknown like `None`: sleep/wake and DHCP flaps
+/// briefly drop every interface, and the sticky flag must not fire on
+/// that alone (with no underlay at all the tunnel is down anyway).
+/// Returns true only when the flag flips false -> true.
+fn apply_underlay(inner: &mut Inner, observed: Option<Vec<String>>) -> bool {
+    if inner.state.phase != Phase::Connected {
+        reset_underlay(inner);
+        return false;
+    }
+    let Some(observed) = observed.filter(|names| !names.is_empty()) else {
+        return false;
+    };
+    match &inner.underlay_baseline {
+        None => {
+            inner.underlay_baseline = Some(observed);
+            false
+        }
+        Some(baseline) if *baseline != observed && !inner.state.network_changed => {
+            inner.state.network_changed = true;
+            true
+        }
+        Some(_) => false,
+    }
 }
 
 /// Pure half of `VpnController::note_selected_portal`, so the state machine
@@ -429,6 +496,7 @@ fn enter_connecting(inner: &mut Inner, portal: &str) -> Result<AttemptId, Phase>
     inner.state.connected_since_epoch_secs = None;
     // New attempt: its start is not confirmed yet (see `worker_started`).
     inner.worker_started = false;
+    reset_underlay(inner);
     // Leaving Connected clears the armed flag in the state this transition
     // emits (it is Connected-only, see `apply_reconnect_armed`).
     apply_reconnect_armed(inner);
@@ -472,6 +540,7 @@ fn enter_disconnecting(inner: &mut Inner) -> Result<(), Phase> {
     match inner.state.phase.clone() {
         Phase::Connected => {
             inner.state.phase = Phase::Disconnecting;
+            reset_underlay(inner);
             // The armed flag must not go stale through the Disconnecting
             // window: clear it in the state this transition emits.
             apply_reconnect_armed(inner);
@@ -506,11 +575,13 @@ fn apply_lock(inner: &mut Inner, lock: Option<LockObservation>) {
             inner.state.phase = Phase::Connected;
             inner.state.connected_since_epoch_secs = Some(obs.connected_since_epoch_secs);
             inner.state.pid = Some(obs.pid.get());
+            reset_underlay(inner);
         }
         (Some(obs), Phase::Connecting) => {
             inner.state.phase = Phase::Connected;
             inner.state.connected_since_epoch_secs = Some(obs.connected_since_epoch_secs);
             inner.state.pid = Some(obs.pid.get());
+            reset_underlay(inner);
         }
         (Some(_), Phase::Connected | Phase::Disconnecting) => {}
         (None, Phase::Connected | Phase::Disconnecting) => {
@@ -520,6 +591,7 @@ fn apply_lock(inner: &mut Inner, lock: Option<LockObservation>) {
             inner.state.pid = None;
             inner.state.gateway = None;
             inner.worker_started = false;
+            reset_underlay(inner);
         }
         (None, _) => {}
     }
@@ -698,6 +770,14 @@ pub fn spawn_status_poller(controller: Arc<VpnController>) {
             // app restarting on a live tunnel) must be adopted as Connected
             // even though no attempt of ours exists to match.
             controller.observe_lock(observation);
+            // Underlay probe only while Connected (no subprocess otherwise);
+            // `apply_underlay` re-checks the phase under the lock.
+            let underlay = if controller.snapshot().phase == Phase::Connected {
+                physical_ipv4_interfaces().await
+            } else {
+                None
+            };
+            controller.observe_underlay(underlay);
             tokio::time::sleep(POLL_INTERVAL).await;
         }
     });
@@ -734,6 +814,74 @@ async fn worker_has_active_pid(label: &str) -> Option<bool> {
         text.lines()
             .any(|line| line.trim_start().starts_with("pid = ")),
     )
+}
+
+/// Physical IPv4 interfaces under the tunnel (`scutil --nwi`, in service
+/// order). `None` when the probe fails or exceeds `NWI_TIMEOUT`: unknown,
+/// not "empty". Bounded because the single poller task awaits it — a hung
+/// configd must not freeze the lock observation with it.
+async fn physical_ipv4_interfaces() -> Option<Vec<String>> {
+    const NWI_TIMEOUT: Duration = Duration::from_secs(3);
+    let probe = tokio::process::Command::new("/usr/sbin/scutil")
+        .arg("--nwi")
+        .kill_on_drop(true)
+        .output();
+    let output = tokio::time::timeout(NWI_TIMEOUT, probe).await.ok()?.ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(parse_nwi_ipv4_interfaces(&String::from_utf8_lossy(
+        &output.stdout,
+    )))
+}
+
+/// Pure half of `physical_ipv4_interfaces`: the physical interface names
+/// of the `IPv4 network interface information` section of `scutil --nwi`,
+/// in order, without duplicates. Interface lines look like
+/// `     en0 : flags      : 0x5 (IPv4,DNS)`; the `REACH : flags 0x...`
+/// summary line and the detail lines (`address    : ...`) are not
+/// interfaces. Only `en<N>` counts: on macOS every Wi-Fi, Ethernet,
+/// USB/Thunderbolt adapter and USB tethering is `en*`, while tunnels
+/// (utun, ipsec, ppp), Internet Sharing/VM bridges (bridge, vmenet, feth)
+/// and the rest are not the underlay the pinned gateway route rides on.
+fn parse_nwi_ipv4_interfaces(output: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut in_ipv4 = false;
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed == "IPv4 network interface information" {
+            in_ipv4 = true;
+            continue;
+        }
+        if !in_ipv4 {
+            continue;
+        }
+        if trimmed == "IPv6 network interface information"
+            || trimmed.starts_with("Network interfaces:")
+        {
+            break;
+        }
+        let Some((name, rest)) = trimmed.split_once(':') else {
+            continue;
+        };
+        // `flags      : 0x5 (...)` is an interface line; `REACH : flags 0x...`
+        // (no second colon) and `address    : ...` are not.
+        let Some(after_flags) = rest.trim_start().strip_prefix("flags") else {
+            continue;
+        };
+        if !after_flags.trim_start().starts_with(':') {
+            continue;
+        }
+        let name = name.trim();
+        let physical = name
+            .strip_prefix("en")
+            .is_some_and(|unit| !unit.is_empty() && unit.chars().all(|c| c.is_ascii_digit()));
+        if !physical || names.iter().any(|n| n == name) {
+            continue;
+        }
+        names.push(name.to_string());
+    }
+    names
 }
 
 /// Pure half of the tailer's startup decision: where to begin reading the
@@ -1091,10 +1239,19 @@ async fn harvest_gateway(app: &AppHandle, gateway: &str) {
 // -- network health (user-space, read-only) -------------------------------------
 //
 // After a worker dies without its graceful teardown (overnight standby,
-// crash, power loss), the DNS servers vpnc-script set with
-// `networksetup -setdnsservers` stay in the system settings and break name
-// resolution. Detecting that needs no privileges: reading a service's DNS
-// is a user operation, and stale DNS only matters while the VPN is down.
+// crash, power loss), DNS configuration set by vpnc-script can outlive it.
+// This depends on the gpclient version:
+//   * <= 3.2.x: the embedded script writes manual DNS with
+//     `networksetup -setdnsservers` on the primary service. That persists
+//     in the system settings and breaks name resolution; the banner below
+//     detects it and gp-admin's snapshot/repair restore it.
+//   * >= 3.3.0: the script publishes volatile scutil keys
+//     (`State:/Network/Service/<utun>/IPv4` + `/DNS`) and never touches the
+//     per-service DNS, so this banner and gp-admin's snapshot/repair are
+//     inert there (a crashed worker's State: keys last until reboot or a
+//     configd restart, which repair does not handle).
+// Detecting the former needs no privileges: reading a service's DNS is a
+// user operation, and stale DNS only matters while the VPN is down.
 
 /// What the panel needs to know about residual VPN DNS settings.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -1816,6 +1973,141 @@ mod tests {
         assert!(inner.state.reconnect_armed);
         enter_disconnecting(&mut inner).unwrap();
         assert!(!inner.state.reconnect_armed);
+    }
+
+    #[test]
+    fn parse_nwi_lists_physical_ipv4_interfaces_in_order() {
+        let sample = "\
+Network information
+
+IPv4 network interface information
+   utun4 : flags      : 0x5 (IPv4,DNS)
+           address    : 10.20.30.40
+           VPN server : 203.0.113.7
+           reach      : 0x00000003 (Reachable,Transient Connection)
+     en7 : flags      : 0x5 (IPv4,DNS)
+           address    : 192.168.1.20
+           reach      : 0x00000002 (Reachable)
+     en0 : flags      : 0x5 (IPv4,DNS)
+           address    : 192.168.1.21
+           reach      : 0x00000002 (Reachable)
+
+   REACH : flags 0x00000003 (Reachable,Transient Connection)
+
+IPv6 network interface information
+     en0 : flags      : 0x6 (IPv6,DNS)
+           address    : fe80::1
+           reach      : 0x00000002 (Reachable)
+
+   REACH : flags 0x00000002 (Reachable)
+
+Network interfaces: en7 en0 utun4
+";
+        assert_eq!(parse_nwi_ipv4_interfaces(sample), ["en7", "en0"]);
+    }
+
+    #[test]
+    fn parse_nwi_handles_no_ipv4_and_ignores_the_ipv6_section() {
+        let none = "\
+Network information
+
+IPv4 network interface information
+   No IPv4 states found
+
+IPv6 network interface information
+     en0 : flags      : 0x6 (IPv6,DNS)
+           address    : fe80::1
+
+   REACH : flags 0x00000002 (Reachable)
+
+Network interfaces: en0
+";
+        assert!(parse_nwi_ipv4_interfaces(none).is_empty());
+        assert!(parse_nwi_ipv4_interfaces("").is_empty());
+    }
+
+    #[test]
+    fn parse_nwi_skips_virtual_interfaces_and_duplicates() {
+        let sample = "\
+IPv4 network interface information
+   utun4 : flags      : 0x5 (IPv4,DNS)
+   ipsec0 : flags      : 0x5 (IPv4,DNS)
+   lo0 : flags      : 0x5 (IPv4,DNS)
+   bridge100 : flags      : 0x5 (IPv4,DNS)
+   vmenet0 : flags      : 0x5 (IPv4,DNS)
+     en0 : flags      : 0x5 (IPv4,DNS)
+     en0 : flags      : 0x5 (IPv4,DNS)
+";
+        assert_eq!(parse_nwi_ipv4_interfaces(sample), ["en0"]);
+    }
+
+    #[test]
+    fn underlay_change_arms_reconnect_while_connected() {
+        let list = |names: &[&str]| Some(names.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let connected = || {
+            let mut inner = Inner::default();
+            inner.state.phase = Phase::Connected;
+            inner
+        };
+
+        // First observation only sets the baseline.
+        let mut inner = connected();
+        assert!(!apply_underlay(&mut inner, list(&["en0"])));
+        assert_eq!(inner.underlay_baseline, list(&["en0"]));
+        assert!(!inner.state.network_changed);
+        // Same list: still quiet. A failed probe (None) and a transient
+        // empty list (sleep/wake, DHCP flap) are both ignored.
+        assert!(!apply_underlay(&mut inner, list(&["en0"])));
+        assert!(!apply_underlay(&mut inner, None));
+        assert!(!apply_underlay(&mut inner, list(&[])));
+        assert!(!inner.state.network_changed);
+        assert_eq!(inner.underlay_baseline, list(&["en0"]));
+
+        // An empty first observation does not become the baseline.
+        let mut empty_first = connected();
+        assert!(!apply_underlay(&mut empty_first, list(&[])));
+        assert_eq!(empty_first.underlay_baseline, None);
+
+        // A changed list flips the flag once, arms Reconnect with no
+        // explicit target, and is sticky (baseline unchanged, even if the
+        // old list comes back or the probe fails).
+        assert!(apply_underlay(&mut inner, list(&["en7", "en0"])));
+        apply_reconnect_armed(&mut inner);
+        assert!(inner.state.network_changed);
+        assert!(inner.state.reconnect_armed);
+        assert_eq!(inner.reconnect_target, None);
+        assert!(!apply_underlay(&mut inner, list(&["en0"])));
+        assert!(!apply_underlay(&mut inner, None));
+        assert!(inner.state.network_changed);
+        assert_eq!(inner.underlay_baseline, list(&["en0"]));
+
+        // A reorder alone counts (the default route follows service order).
+        let mut inner = connected();
+        apply_underlay(&mut inner, list(&["en7", "en0"]));
+        assert!(apply_underlay(&mut inner, list(&["en0", "en7"])));
+
+        // Leaving Connected clears flag and baseline.
+        let mut inner = connected();
+        apply_underlay(&mut inner, list(&["en0"]));
+        apply_underlay(&mut inner, list(&["en1"]));
+        assert!(inner.state.network_changed);
+        enter_disconnecting(&mut inner).unwrap();
+        apply_reconnect_armed(&mut inner);
+        assert!(!inner.state.network_changed);
+        assert!(!inner.state.reconnect_armed);
+        assert_eq!(inner.underlay_baseline, None);
+
+        let mut inner = connected();
+        apply_underlay(&mut inner, list(&["en0"]));
+        apply_underlay(&mut inner, list(&["en1"]));
+        apply_lock(&mut inner, None);
+        assert!(!inner.state.network_changed);
+        assert_eq!(inner.underlay_baseline, None);
+
+        // Outside Connected, observations are dropped.
+        let mut inner = Inner::default();
+        assert!(!apply_underlay(&mut inner, list(&["en0"])));
+        assert_eq!(inner.underlay_baseline, None);
     }
 
     #[test]
